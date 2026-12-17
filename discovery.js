@@ -34,12 +34,10 @@ function config() {
     workers: Math.max(1, envInt('FV_WORKERS', 8)),
     legsAhead: envInt('FV_LEGS_AHEAD', 3),
     lookaheadHours: envInt('FV_LOOKAHEAD_HOURS', 24),
-    fallbackCandidates: envInt('FV_FALLBACK_CANDIDATES', 4),
+    fallbackCandidates: envInt('FV_FALLBACK_CANDIDATES', 15),   // departures checked to find a plane's next flight
     minGroundMin: envInt('FV_MIN_GROUND_MIN', 20),
     enRouteMarginMin: envInt('FV_ENROUTE_MARGIN_MIN', 10),
     maxDistanceMi: envInt('FV_MAX_DISTANCE_MI', 1150),
-    // where to read a plane's upcoming flights once its tail number is known (first that works)
-    scheduleOrder: (process.env.FV_SCHEDULE_ORDER || 'flightaware,airnav,fr24').split(',').map(x => x.trim().toLowerCase()).filter(Boolean),
     turnaroundMin: 35,
     thresholdMin: 30
   };
@@ -94,7 +92,7 @@ async function discover({ now = Date.now(), onProgress = () => {}, onUpdate = ()
   const seedKeys = new Set();
   const tailsDone = new Set();
   const stats = { boardRows: 0, flightsChecked: 0, confirmedCandidates: 0, longSkipped: 0, aircraftFollowed: 0,
-    aircraftNotLateEnough: 0, inboundAttached: 0, fr24Tails: 0, airnavTails: 0, adsbTails: 0, adsbFound: 0, adsbFoundViaInbound: 0, faSchedules: 0, airnavSchedules: 0, fr24Schedules: 0, tailsVerified: 0, tailsNotVerified: 0, legsLinked: 0, fallbackLinks: 0, swaps: 0, linkConflicts: 0 };
+    aircraftNotLateEnough: 0, inboundAttached: 0, fr24Tails: 0, airnavTails: 0, adsbTails: 0, adsbFound: 0, adsbFoundViaInbound: 0, adsbForConfirmed: 0, faSchedules: 0, airnavSchedules: 0, fr24Schedules: 0, tailsVerified: 0, tailsNotVerified: 0, legsLinked: 0, fallbackLinks: 0, swaps: 0, linkConflicts: 0 };
 
   // ---------- page access ----------
   async function get(source, url) {
@@ -238,6 +236,11 @@ async function discover({ now = Date.now(), onProgress = () => {}, onUpdate = ()
             const f = await flight({ airline: 'UA', number: r.number, date: src.localDate(r.schedIso, r.airport), depapt: r.airport });
             if (!f) return;
             primary.add(f.recKey); dirty = true;
+            if (!f.rec._fv.tail && !f.rec._fv.tailSeen) {
+              const nums = [r.number, ...(f.prev && f.prev.number ? [String(f.prev.number)] : [])];
+              const hit = await adsbFind(nums, [r.airport]);
+              if (hit) { f.rec._fv.tailSeen = hit.tail; stats.adsbForConfirmed++; }
+            }
             if (f.prev && !f.rec._fv.prevKey) {
               const inb = await flight({ airline: f.prev.airline || 'UA', number: f.prev.number, date: f.prev.date, depapt: f.prev.depapt });
               if (inb && inb.recKey !== f.recKey) { f.rec._fv.prevKey = inb.recKey; dirty = true; stats.inboundAttached++; }
@@ -270,126 +273,41 @@ async function discover({ now = Date.now(), onProgress = () => {}, onUpdate = ()
     stats.aircraftFollowed++;
     const origin = sr.origin.code_iata, dest = sr.destination.code_iata;
 
-    let verifiedLegs = null, tail = null;
-    const sd = ms(sr.scheduled_out);
-    const depDate = sr.scheduled_out ? src.localDate(sr.scheduled_out, origin) : s.date;   // actual local departure date
-
-    // ---- 1. Tail number: adsb.lol (live transponder data), AirNav, Flightradar24, then United fleet number ----
-    let tailSource = null, scheduleFrom = null;
-    // The late flight may not be flying yet, but the plane that will fly it usually is: on its way in
-    // (FlightView's "Aircraft's Previous Flight") or at the gate with its transponder on. One adsb.lol
-    // request per airport lists every plane within 250 nm, so look there for this flight's callsign and
-    // the inbound flight's. The tail is confirmed on the plane's own page below.
+    // ---- Tail number (for display only): adsb.lol live transponder data ----
+    // The plane that will fly the late flight is usually on its way in (FlightView's "Aircraft's Previous
+    // Flight") or at the gate with its transponder on. One adsb.lol request per airport lists every plane
+    // within 250 nm, so look there for this flight's callsign and the inbound flight's.
+    // FlightAware, Flightradar24, AirNav and United were removed: they all block the tracker. The plane's
+    // next flights come from FlightView's previous-flight links below.
     const adsbNums = [numOf(sr)];
     if (seed.prev && seed.prev.number && seed.prev.number !== numOf(sr)) adsbNums.push(String(seed.prev.number));
     const hit = await adsbFind(adsbNums, [dest, origin]);
-    if (hit) { tail = hit.tail; tailSource = 'adsb'; stats.adsbFound++; if (hit.num !== numOf(sr)) stats.adsbFoundViaInbound++; }
-    const anf = tail ? null : await get('airnav', src.airnavFlightUrl(numOf(sr)));
-    const anTail = anf ? src.parseAirnavFlight(anf, origin, depDate) : null;
-    if (anTail) { tail = anTail; tailSource = 'airnav'; }
-    const frf = tail ? null : await get('fr24', src.fr24FlightUrl(numOf(sr)));
-    const frTail = frf ? src.parseFr24Flight(frf, origin, depDate) : null;
-    if (frTail) { tail = frTail; tailSource = 'fr24'; }
-    else if (!tail) {
-      const up = await get('united', src.unitedUrl(numOf(sr), depDate, origin, dest));
-      const ui = up ? src.parseUnited(up) : null;
-      if (ui && ui.fleet) { sr._fv.fleet = ui.fleet; const t = src.tailForFleet(ui.fleet); if (t) { tail = t; tailSource = 'fleet'; } }
-    }
-
-    // ---- 2. That plane's upcoming flights: FlightAware aircraft page first, Flightradar24's as backup ----
-    if (tail) {
-      if (tailsDone.has(tail)) return;           // same plane already being followed by another task
-      tailsDone.add(tail);
-      for (const which of cfg.scheduleOrder) {
-        let legs = null, pg = null;
-        if (which === 'flightaware') { pg = await get('flightaware', src.faHistoryUrl(tail)); legs = pg ? src.parseFaHistory(pg, tail) : null; }
-        else if (which === 'airnav') { pg = await get('airnav', src.airnavAircraftUrl(tail)); legs = pg ? src.parseAirnavAircraft(pg) : null; }
-        else if (which === 'fr24') { pg = await get('fr24', src.fr24AircraftUrl(tail)); legs = pg ? src.parseFr24Aircraft(pg) : null; }
-        if (!legs || !legs.length) {
-          const site = { fr24: 'Flightradar24', airnav: 'AirNav', flightaware: 'FlightAware' }[which];
-          if (pg && !unreadableNoted[which]) {          // one detailed note per site, to diagnose layout/blocking
-            unreadableNoted[which] = true;
-            const t = String(pg.text || '').replace(/\s+/g, ' ').trim();
-            const histLinks = (pg.links || []).filter(l => /\/history\/\d{8}\//.test(l.href || '')).length;
-            const i = t.search(/Flight Activity|History|Origin/i);
-            notes.push(`${site}: ${tail}'s page loaded but no flights could be read (HTTP ${pg.status || '?'}, ${(pg.tables || []).length} tables, ${histLinks} flight links; text: "${t.slice(Math.max(0, i), Math.max(0, i) + 120)}")`);
-          }
-          stats[`${which}Unreadable`] = (stats[`${which}Unreadable`] || 0) + (pg ? 1 : 0);
-          continue;
-        }
-        // the plane's page must contain this exact flight before its later flights are trusted
-        const idx = legs.findIndex(l => l.from === origin && l.to === dest && Math.abs(ms(l.depIso) - sd) <= 90 * MIN && (!l.number || l.number === numOf(sr)));
-        if (idx >= 0) { verifiedLegs = legs.slice(idx + 1); scheduleFrom = which; break; }
-        notes.push(`${{ fr24: 'Flightradar24', airnav: 'AirNav', flightaware: 'FlightAware' }[which]}: ${sr.ident} not on ${tail}'s page`);
-      }
-      if (verifiedLegs) {
-        sr._fv.tail = tail; stats.tailsVerified++;
-        if (tailSource === 'fr24') stats.fr24Tails++;
-        if (tailSource === 'airnav') stats.airnavTails++;
-        if (tailSource === 'adsb') stats.adsbTails++;
-        stats[{ flightaware: 'faSchedules', airnav: 'airnavSchedules', fr24: 'fr24Schedules' }[scheduleFrom]]++;
-      } else {
-        stats.tailsNotVerified++;
-        notes.push(`${tailSource === 'fleet' ? `fleet #${sr._fv.fleet} -> ` : ''}${tail} not confirmed for ${sr.ident} - using previous-flight check`);
-        tail = null;
-      }
+    if (hit) {
+      sr._fv.tailSeen = hit.tail; stats.adsbFound++; if (hit.num !== numOf(sr)) stats.adsbFoundViaInbound++;
+      if (tailsDone.has(hit.tail)) return;       // same plane already being followed by another task
+      tailsDone.add(hit.tail);
     }
 
     let prev = seed, prevEff = E;
     for (let step = 0; step < cfg.legsAhead && !halt; step++) {
-      let next = null;
-      if (verifiedLegs) {
-        const leg = verifiedLegs[step];
-        if (!leg || ms(leg.depIso) - now > cfg.lookaheadHours * 3600000) break;
-        next = await legFlight(leg);
-        if (!next) break;
-        if (next.prev && next.prev.number !== numOf(prev.rec)) {
-          notes.push(`${next.rec.ident}: previous flight is UA${next.prev.number}, not ${prev.rec.ident} (aircraft swap?)`);
-          stats.swaps++; break;
-        }
-        if (!linkTo(next, prev.recKey)) break;
-        next.rec._fv.tail = tail; stats.legsLinked++;
-      } else {
-        next = await fallbackNext(prev);
-        if (!next) break;
-        if (!linkTo(next, prev.recKey)) break;
-        stats.fallbackLinks++;
-      }
+      // the plane's next flight: the departure whose FlightView page lists this flight as its previous one
+      const next = await fallbackNext(prev);
+      if (!next) break;
+      if (!linkTo(next, prev.recKey)) break;
+      stats.fallbackLinks++;
       prevEff = effArr(next.rec, prevEff);
       if (!stillMatters(next.rec, prevEff)) break;      // delay absorbed - stop following
       prev = next;
     }
   }
 
-  // UA number for a FlightAware leg: departures board if soon, else the route list
-  async function legFlight(leg) {
-    const ld = ms(leg.depIso);
-    const date = src.localDate(leg.depIso, leg.from);
-    if (leg.number) return flight({ airline: 'UA', number: leg.number, date, depapt: leg.from });   // Flightradar24 gives the number
-    if (leg.ident) { notes.push(`next flight ${leg.ident} is not a United flight - stopped following`); return null; }
-    let num = null;
-    if (ld - now <= 3 * 3600000) {
-      const rows = await board(leg.from, 'departures');
-      const m = (rows || []).filter(r => r.other === leg.to && Math.abs(ms(r.schedIso) - ld) <= 20 * MIN)
-        .sort((a, b) => Math.abs(ms(a.schedIso) - ld) - Math.abs(ms(b.schedIso) - ld))[0];
-      if (m) num = m.number;
-    }
-    if (!num) {
-      const rows = await route(leg.from, leg.to, date);
-      const m = (rows || []).filter(r => r.depIso && Math.abs(ms(r.depIso) - ld) <= 30 * MIN)
-        .sort((a, b) => Math.abs(ms(a.depIso) - ld) - Math.abs(ms(b.depIso) - ld))[0];
-      if (m) num = m.number;
-    }
-    if (!num) { notes.push(`no United flight found ${leg.from}-${leg.to} near ${leg.depIso.slice(11, 16)}Z`); return null; }
-    return flight({ airline: 'UA', number: num, date, depapt: leg.from });
-  }
 
   // next departure at the arrival airport whose "Aircraft's Previous Flight" is prev
   async function fallbackNext(prev) {
     const ap = prev.rec.destination.code_iata;
     const arr = ms(prev.rec.scheduled_in);
     const rows = await board(ap, 'departures');
-    const cands = (rows || []).filter(r => { const d = ms(r.schedIso) - arr; return d >= 15 * MIN && d <= 4 * 3600000; })
+    const cands = (rows || []).filter(r => { const d = ms(r.schedIso) - arr; return d >= 10 * MIN && d <= 4 * 3600000; })
       .sort((a, b) => ms(a.schedIso) - ms(b.schedIso)).slice(0, cfg.fallbackCandidates);
     for (const c of cands) {
       const f = await flight({ airline: 'UA', number: c.number, date: src.localDate(c.schedIso, ap), depapt: ap });
@@ -404,7 +322,10 @@ async function discover({ now = Date.now(), onProgress = () => {}, onUpdate = ()
     cfg.extraAirports.forEach(a => queueAirport(a, now));
     const ticker = setInterval(() => emit(false), 1000);
     try {
-      await Promise.all(Array.from({ length: cfg.workers }, async () => {
+      // Never run past the time limit: if pages hang, stop waiting for them (closing the browser below ends them).
+      let deadlineTimer;
+      const deadline = new Promise(r => { deadlineTimer = setTimeout(r, Math.max(0, t0 + (cfg.maxMinutes + 2) * MIN - Date.now())); });
+      await Promise.race([deadline.then(() => { halt = halt || `time limit (${cfg.maxMinutes} min) reached - some pages never finished loading`; }), Promise.all(Array.from({ length: cfg.workers }, async () => {
         for (;;) {
           if (!halt && Date.now() - t0 > cfg.maxMinutes * MIN) halt = `time limit (${cfg.maxMinutes} min) reached`;
           if (halt) return;
@@ -415,7 +336,8 @@ async function discover({ now = Date.now(), onProgress = () => {}, onUpdate = ()
           catch (e) { if (isBlock(e)) { stoppedReason = stoppedReason || e.message; halt = halt || e.message; } else notes.push(`error: ${String(e.message).split('\n')[0].slice(0, 120)}`); }
           finally { running--; emit(false); }
         }
-      }));
+      }))]);
+      clearTimeout(deadlineTimer);
     } finally { clearInterval(ticker); }
   } finally {
     await L.close();
@@ -423,7 +345,7 @@ async function discover({ now = Date.now(), onProgress = () => {}, onUpdate = ()
 
   const tasksLeft = tasks.length;
   const partial = !!halt || tasksLeft > 0;
-  for (const s of off) if (s !== 'flightview' && !(L.siteBlocked || {})[s]) notes.push(`${s} is off - used previous-flight check instead of tail numbers`);
+  if (off.has('adsb') && !(L.siteBlocked || {}).adsb) notes.push('adsb.lol is off - no tail numbers shown');
   const coverage = {
     partial,
     reason: halt || null,
