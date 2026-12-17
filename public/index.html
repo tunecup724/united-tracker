@@ -63,6 +63,9 @@
   .jb-no { color: #ef4444; font-family: monospace; font-size: 10px; font-weight: 700; margin-top: 4px; white-space: nowrap; }
   .jb-unk { color: #4a6080; font-family: monospace; font-size: 10px; margin-top: 4px; white-space: nowrap; }
   .pred-tag { background: rgba(124,58,237,0.15); color: #a78bfa; border: 1px solid rgba(124,58,237,0.35); padding: 3px 8px; border-radius: 4px; font-size: 10px; font-family: monospace; font-weight: 700; white-space: nowrap; }
+  .tail-btn { display: inline-block; margin-top: 4px; background: #0d1829; color: #7dd3fc; border: 1px solid #1e3a5f; font-family: monospace; font-size: 10px; font-weight: 700; padding: 3px 7px; border-radius: 4px; cursor: default; white-space: nowrap; }
+  .tail-links { margin-top: 3px; white-space: nowrap; }
+  .tail-links a { color: #4a6080; font-family: monospace; font-size: 9px; margin-right: 6px; text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -71,12 +74,11 @@
     <div class="badge">UA</div>
     <div>
       <div class="title">Wouldn't You Like To Know</div>
-      <div class="sub">manual scans only - data expires after 2h</div>
+      <div class="sub">AUTO repeats the search until you turn it off - data expires after 2h</div>
     </div>
   </div>
   <div class="controls">
     <span class="age" id="lastUpdated"></span>
-    <button class="btn" id="scanBtn" onclick="startScan()">SCAN NOW</button>
     <button class="btn btn-auto-off" id="autoBtn" onclick="toggleAuto()">AUTO: OFF</button>
     <input class="fv-input" id="fvFlights" placeholder="Blank = auto search" autocomplete="off" autocapitalize="characters">
     <button class="btn" id="fvBtn" onclick="startFlightViewSearch()">SEARCH FLIGHTS</button>
@@ -131,8 +133,8 @@
         <tr><td colspan="18">
           <div class="empty">
             <div style="font-size:36px">&#9992;</div>
-            <div class="empty-title">Tap SCAN NOW to load flights</div>
-            <div style="font-size:11px">Nothing runs in the background - scans only happen when you ask.</div>
+            <div class="empty-title">Tap SEARCH FLIGHTS to find delays</div>
+            <div style="font-size:11px">Or turn AUTO on to keep searching until you turn it off.</div>
           </div>
         </td></tr>
       </tbody>
@@ -259,14 +261,14 @@ function setAirport(ap) {
 function renderTable(flights) {
   const rowClass = f => f.predicted ? 'row-pred' : (f.risk==='high'?'row-high':f.risk==='med'?'row-med':'row-low');
   if (flights.length === 0) {
-    $id('tbody').innerHTML = '<tr><td colspan="18"><div class="empty"><div class="empty-title">No flights to show</div><div style="font-size:11px">Tap SCAN NOW to fetch current delays.</div></div></td></tr>';
+    $id('tbody').innerHTML = '<tr><td colspan="18"><div class="empty"><div class="empty-title">No flights to show</div><div style="font-size:11px">' + (autoMode ? 'AUTO is on - delays appear here as searches find them.' : 'Tap SEARCH FLIGHTS to find current delays.') + '</div></div></td></tr>';
     return;
   }
   $id('tbody').innerHTML = flights.map(function(f) {
     const inbArr = f.inboundLanded ? f.inboundActualArr : (f.inboundEstArr || '-');
     const inbColor = f.inboundLanded ? '#22c55e' : '#fff';
     return '<tr class="' + rowClass(f) + '">' +
-      '<td><b style="font-family:monospace;color:#fff;font-size:14px">' + f.flightNum + '</b></td>' +
+      '<td><b style="font-family:monospace;color:#fff;font-size:14px">' + f.flightNum + '</b>' + tailCell(f) + '</td>' +
       '<td>' + typeCell(f) + '</td>' +
       '<td><b style="font-family:monospace;color:#fff">' + f.depAirport + '</b></td>' +
       '<td><b style="font-family:monospace;color:#fff">' + f.dest + '</b></td>' +
@@ -321,50 +323,34 @@ async function loadData() {
 
     hide('warnBox');
     if (data.dataStale) {
-      show('warnBox', 'Last scan was over 2 hours ago - data expired. Tap SCAN NOW for current flights.');
+      show('warnBox', 'Last search was over 2 hours ago - data expired. Tap SEARCH FLIGHTS for current flights.');
     }
 
     if (data.refreshing) {
-      show('progBox', 'SCANNING: ' + (data.scanProgress || 'working') + (data.rateLimitHits ? ' | ' + data.rateLimitHits + ' rate-limit waits' : ''));
-      $id('scanBtn').disabled = true;
-      $id('scanBtn').textContent = 'SCANNING...';
+      show('progBox', (autoMode ? 'AUTO - SEARCHING: ' : 'SEARCHING: ') + (data.scanProgress || 'working'));
       $id('fvBtn').disabled = true;
-      $id('fvBtn').textContent = data.source === 'flightview' ? 'SEARCHING...' : 'SEARCH FLIGHTS';
-      if (!pollTimer) pollTimer = setInterval(loadData, 5000);
+      $id('fvBtn').textContent = 'SEARCHING...';
     } else {
-      $id('scanBtn').disabled = false;
-      $id('scanBtn').textContent = 'SCAN NOW';
       $id('fvBtn').disabled = false;
       $id('fvBtn').textContent = 'SEARCH FLIGHTS';
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      const next = autoMode ? ' | AUTO: next search starts within ' + (data.autoGapMin != null ? data.autoGapMin : 2) + ' min' : '';
       if (data.lastUpdated) {
-        show('progBox', data.confirmedDelays + ' confirmed + ' + data.predictedDelays + ' predicted, ' + data.total + ' scanned' + (data.scanProgress ? ' | ' + data.scanProgress : '') + (data.lastError ? ' | ERROR: ' + data.lastError : ''));
+        show('progBox', data.confirmedDelays + ' confirmed + ' + data.predictedDelays + ' predicted, ' + data.total + ' scanned' + (data.scanProgress ? ' | ' + data.scanProgress : '') + (data.lastError ? ' | ERROR: ' + data.lastError : '') + next);
+      } else if (autoMode) {
+        show('progBox', 'AUTO is on - the first search is starting...');
       } else {
         hide('progBox');
       }
     }
+    // keep the page updating while a search runs or AUTO is on
+    if ((data.refreshing || autoMode) && !pollTimer) pollTimer = setInterval(loadData, 5000);
+    if (!data.refreshing && !autoMode && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   } catch(e) {
     show('errBox', 'Error: ' + e.message);
   }
 }
 
-async function startScan() {
-  $id('scanBtn').disabled = true;
-  $id('scanBtn').textContent = 'STARTING...';
-  hide('errBox');
-  try {
-    await fetch('/api/scan');
-    show('progBox', 'Scan started - flights will appear as they are found...');
-    if (!pollTimer) pollTimer = setInterval(loadData, 5000);
-    setTimeout(loadData, 2000);
-  } catch(e) {
-    show('errBox', 'Error: ' + e.message);
-    $id('scanBtn').disabled = false;
-    $id('scanBtn').textContent = 'SCAN NOW';
-  }
-}
-
-// FlightView search: runs once per button press, never on a timer.
+// SEARCH FLIGHTS: runs once per press. AUTO repeats it until turned off.
 function todayLocal() {
   const d = new Date();
   return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
@@ -408,13 +394,26 @@ async function toggleAuto() {
     $id('autoBtn').textContent = 'AUTO: ' + (autoMode ? 'ON' : 'OFF');
     $id('autoBtn').className = 'btn ' + (autoMode ? 'btn-auto-on' : 'btn-auto-off');
     if (autoMode) {
-      show('progBox', 'AUTO mode ON - scanning every 30 min. Turn OFF when done to stop API charges.');
+      show('progBox', 'AUTO is on - searching now, then again and again until you turn it off.');
       if (!pollTimer) pollTimer = setInterval(loadData, 5000);
+    } else {
+      show('progBox', 'AUTO is off - a search already running will finish, and no new ones will start.');
     }
-    loadData();
+    setTimeout(loadData, 1500);
   } catch(e) {
     show('errBox', 'Error: ' + e.message);
   }
+}
+
+// ---------- Tail number on a row (from adsb.lol live data) + links for your own browser ----------
+function escH(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function tailCell(f) {
+  const t = f.tailNum || f.tail;
+  if (!t) return '';
+  const tl = String(t).toUpperCase();
+  return '<div><span class="tail-btn" title="Tail number seen on live transponder data (adsb.lol)">' + escH(tl) + '</span></div>' +
+    '<div class="tail-links"><a href="https://www.flightaware.com/live/flight/' + encodeURIComponent(tl) + '" target="_blank" rel="noopener">FA</a>' +
+    '<a href="https://www.flightradar24.com/data/aircraft/' + encodeURIComponent(tl.toLowerCase()) + '" target="_blank" rel="noopener">FR24</a></div>';
 }
 
 loadData();
