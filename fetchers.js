@@ -19,6 +19,7 @@ class SiteBlockedError extends Error {}   // one site refused or challenged us; 
 
 const envInt = (n, d) => { const v = parseInt(process.env[n], 10); return Number.isFinite(v) && v >= 0 ? v : d; };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const JSON_SOURCES = new Set(['adsb', 'opensky']);   // plain HTTPS JSON APIs, no browser
 
 const SOURCES = {
   flightview:  { flag: 'FLIGHTVIEW_LIVE',      short: 'fv' },
@@ -27,11 +28,12 @@ const SOURCES = {
   fr24:        { flag: 'FR24_LIVE',            short: 'fr' },
   jetblue:     { flag: 'JETBLUE_LIVE',         short: 'jb' },
   airnav:      { flag: 'AIRNAV_LIVE',          short: 'an' },
-  adsb:        { flag: 'ADSB_LIVE',            short: 'ad' }
+  adsb:        { flag: 'ADSB_LIVE',            short: 'ad' },
+  opensky:     { flag: 'OPENSKY_LIVE',         short: 'os' }
 };
-const REAL_BASE = { flightview: 'https://www.flightview.com', united: 'https://www.united.com', flightaware: 'https://www.flightaware.com', fr24: 'https://www.flightradar24.com', jetblue: 'https://www.jetblue.com', airnav: 'https://www.airnavradar.com', adsb: 'https://api.adsb.lol' };
+const REAL_BASE = { flightview: 'https://www.flightview.com', united: 'https://www.united.com', flightaware: 'https://www.flightaware.com', fr24: 'https://www.flightradar24.com', jetblue: 'https://www.jetblue.com', airnav: 'https://www.airnavradar.com', adsb: 'https://api.adsb.lol', opensky: 'https://opensky-network.org' };
 // Test-only base URL overrides (point a source at a local test server).
-const TEST_ENV = { flightview: 'FV_TEST_BASE_URL', united: 'UA_TEST_BASE_URL', flightaware: 'FA_TEST_BASE_URL', fr24: 'FR24_TEST_BASE_URL', jetblue: 'JB_TEST_BASE_URL', airnav: 'AN_TEST_BASE_URL', adsb: 'AD_TEST_BASE_URL' };
+const TEST_ENV = { flightview: 'FV_TEST_BASE_URL', united: 'UA_TEST_BASE_URL', flightaware: 'FA_TEST_BASE_URL', fr24: 'FR24_TEST_BASE_URL', jetblue: 'JB_TEST_BASE_URL', airnav: 'AN_TEST_BASE_URL', adsb: 'AD_TEST_BASE_URL', opensky: 'OS_TEST_BASE_URL' };
 const base = src => (process.env[TEST_ENV[src]] || REAL_BASE[src]).replace(/\/$/, '');
 
 function sourceMode(src) {
@@ -56,7 +58,7 @@ function fixtureKey(src, url) {
 const BLOCK_PATTERNS = /captcha|verify (that )?you are (a )?human|are you a robot|unusual traffic|access denied|request (has been )?blocked|press (and|&) hold|checking your browser|verifying your browser|pardon our interruption|just a moment\.\.\./i;
 
 function checkBlocked(src, page) {
-  if (page.status && [401, 403, 407, 429, 451, 503].includes(page.status)) throw new BlockedError(`${src}: HTTP ${page.status} - stopped`);
+  if (page.status && [401, 402, 403, 407, 429, 451, 503].includes(page.status)) throw new BlockedError(`${src}: HTTP ${page.status} - stopped`);
   if (BLOCK_PATTERNS.test((page.text || '').slice(0, 5000))) throw new BlockedError(`${src}: CAPTCHA / verification page - stopped`);
 }
 
@@ -66,7 +68,7 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
   const fixDir = process.env.FV_FIXTURE_DIR || '';
   const fixDelay = envInt('FV_FIXTURE_DELAY_MS', 0);
   const cache = new Map();                 // url -> Promise(page)
-  const counts = { flightview: 0, united: 0, flightaware: 0, fr24: 0, jetblue: 0, airnav: 0, adsb: 0 };
+  const counts = { flightview: 0, united: 0, flightaware: 0, fr24: 0, jetblue: 0, airnav: 0, adsb: 0, opensky: 0 };
   const active = {}, waiters = {}, nextStart = {};
   let total = 0, blocked = null, loaded = 0;
   const loadedUrls = new Set();
@@ -77,7 +79,8 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
     active[src] = active[src] || 0; waiters[src] = waiters[src] || [];
     while (active[src] >= sp.concurrency) await new Promise(r => waiters[src].push(r));
     active[src]++;
-    const gap = src === 'adsb' ? envInt('FV_ADSB_GAP_MS', 2000) : sp.gapMs;
+    // adsb.lol and FlightAware limit how fast you can ask, so space their requests more
+    const gap = src === 'adsb' ? envInt('FV_ADSB_GAP_MS', 2000) : src === 'flightaware' ? envInt('FV_FA_GAP_MS', 5000) : sp.gapMs;
     if (sourceMode(src) === 'live' && gap) {                 // space page starts on each site
       const now = Date.now(), start = Math.max(now, nextStart[src] || 0);
       nextStart[src] = start + gap;
@@ -105,19 +108,20 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
   }
 
   // adsb.lol is an open JSON API: plain HTTPS request, no browser needed
-  async function liveJson(url) {
+  async function liveJson(url, opts) {
     for (let attempt = 0; ; attempt++) {
-      const r = await liveJsonOnce(url);
+      const r = await liveJsonOnce(url, opts);
       if (r.status !== 429 || attempt >= envInt('FV_ADSB_RETRIES', 3)) return r;
       const wait = (parseInt(r.retryAfter, 10) || 0) * 1000 || envInt('FV_ADSB_RETRY_MS', 15000) * (attempt + 1);
       await sleep(Math.min(wait, 60000));                    // "too many requests": slow down, then try again
     }
   }
-  async function liveJsonOnce(url) {
+  async function liveJsonOnce(url, opts = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 20000);
     try {
-      const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'united-delay-tracker (personal, on-demand)', Accept: 'application/json' } });
+      const r = await fetch(url, { signal: ctrl.signal, method: opts.method || 'GET', body: opts.body,
+        headers: { 'User-Agent': 'united-delay-tracker (personal, on-demand)', Accept: 'application/json', ...(opts.headers || {}) } });
       return { status: r.status, retryAfter: r.headers.get('retry-after'), text: await r.text(), links: [], tables: [] };
     } catch (e) {
       const err = new Error(`connection refused (${e.name === 'AbortError' ? 'timeout' : (e.cause && e.cause.code) || e.message})`);
@@ -128,6 +132,8 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
   async function live(url) {
     const ctx = await ensureBrowser();
     const page = await ctx.newPage();
+    // hard limit per page: a page that hangs (stuck script, dead connection) is closed, which ends any wait on it
+    const killer = setTimeout(() => page.close().catch(() => {}), envInt('FV_PAGE_HARD_TIMEOUT_MS', 90000));
     try {
       let resp;
       try { resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }); }
@@ -160,7 +166,7 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
         links: [...document.querySelectorAll('a[href]')].slice(0, 400).map(a => ({ text: a.innerText.trim(), href: a.href })),
         tables: [...document.querySelectorAll('table')].slice(0, 10).map(t => [...t.rows].slice(0, 1500).map(r => [...r.cells].map(c => c.innerText.trim())))
       }), status);
-    } finally { await page.close().catch(() => {}); }
+    } finally { clearTimeout(killer); await Promise.race([page.close().catch(() => {}), sleep(10000)]); }
   }
 
   function fixture(src, url) {
@@ -188,10 +194,12 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
     get uniqueUrls() { return loadedUrls.size; },
     get blocked() { return blocked; },
     get siteBlocked() { return { ...siteBlocked }; },
-    get(src, url) {
+    // opts (JSON sources only): { method, headers, body } - the body is part of the cache key
+    get(src, url, opts) {
+      const key = opts && opts.body ? `${url}#${opts.body}` : url;
       if (blocked) return Promise.reject(new BlockedError(blocked));
       if (siteBlocked[src]) return Promise.reject(new SiteBlockedError(siteBlocked[src]));
-      if (cache.has(url)) return cache.get(url);              // never download the same page twice
+      if (cache.has(key)) return cache.get(key);              // never download the same page twice
       const mode = sourceMode(src);
       if (mode === 'disabled') return Promise.reject(new DisabledError(`${src} live retrieval is off`));
       if (total >= maxPages) return Promise.reject(new LimitError(`page limit (${maxPages}) reached`));
@@ -201,12 +209,13 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
         try {
           if (blocked) { total--; throw new BlockedError(blocked); }
           if (siteBlocked[src]) { total--; throw new SiteBlockedError(siteBlocked[src]); }
-          loaded++; counts[src]++; loadedUrls.add(url);
+          loaded++; counts[src]++; loadedUrls.add(key);
           onPage(src, url, loaded);
           if (mode === 'fixtures' && fixDelay) await sleep(fixDelay);
           let page;
           try {
-            page = mode === 'fixtures' ? fixture(src, url) : src === 'adsb' ? await liveJson(url) : await live(url);
+            page = mode === 'fixtures' ? fixture(src, opts && opts.body ? `${url}${url.includes('?') ? '&' : '?'}body=${opts.body}` : url)
+            : JSON_SOURCES.has(src) ? await liveJson(url, opts) : await live(url);
             checkBlocked(src, page);
           } catch (e) {
             if (!(e instanceof BlockedError) && !e.refused) throw e;           // ordinary error (e.g. timeout): just this page
@@ -218,10 +227,10 @@ function createLoader({ onPage = () => {}, maxPages = 1500 } = {}) {
           return page;
         } finally { release(src); }
       })();
-      cache.set(url, p);
+      cache.set(key, p);
       return p;
     },
-    async close() { if (browser) await browser.close().catch(() => {}); browser = null; context = null; }
+    async close() { if (browser) await Promise.race([browser.close().catch(() => {}), sleep(15000)]); browser = null; context = null; }
   };
 }
 
