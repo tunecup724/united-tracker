@@ -1,6 +1,5 @@
 const express = require('express');
 const cors = require('cors');
-const axios = require('axios');
 const path = require('path');
 const flightview = require('./flightview');
 const discovery = require('./discovery');
@@ -12,23 +11,10 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
 const PORT = process.env.PORT || 3000;
-const FA_KEY = process.env.FA_KEY || '5PTexDEFwT5mzFAXHHV5KqZ316bLit8F';
-const FA_URL = 'https://aeroapi.flightaware.com/aeroapi';
-
 const TURNAROUND_MIN = 35;
-const AUTO_INTERVAL_MIN = 30;
-
-const CALL_GAP_MS = 100;
-const INBOUND_BATCH = 25;
-const MAX_RETRIES = 4;
-const BACKOFF_BASE_MS = 3000;
-const SCAN_TIMEOUT_MS = 20 * 60 * 1000;
+// AUTO: runs the delay search again and again (like pressing SEARCH FLIGHTS) until turned off.
+const AUTO_GAP_MIN = Math.max(0, parseFloat(process.env.FV_AUTO_GAP_MIN || '2'));   // pause between searches
 const MAX_DATA_AGE_MS = 2 * 60 * 60 * 1000;
-
-const MAX_PAGE_LOOPS = 40;
-const HORIZON_HOURS = 48;
-
-const OPERATORS = ['UAL', 'SKW', 'RPA', 'GJS', 'AWI'];
 
 let autoMode = false;
 let autoTimer = null;
@@ -40,41 +26,6 @@ let cache = {
 };
 
 let acc = { confirmed: [], predicted: [], candidates: [], seen: new Set(), totalScanned: 0, stats: {} };
-
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-let lastCallTime = 0;
-async function throttledGet(url, params, attempt = 0) {
-  const wait = CALL_GAP_MS - (Date.now() - lastCallTime);
-  if (wait > 0) await sleep(wait);
-  lastCallTime = Date.now();
-  try {
-    return await axios.get(url, { headers: { 'x-apikey': FA_KEY }, params, timeout: 30000 });
-  } catch (e) {
-    if (e.response?.status === 429 && attempt < MAX_RETRIES) {
-      cache.rateLimitHits++;
-      const backoff = BACKOFF_BASE_MS * Math.pow(2, attempt);
-      console.warn(`429 - backing off ${backoff/1000}s`);
-      await sleep(backoff);
-      lastCallTime = 0;
-      return throttledGet(url, params, attempt + 1);
-    }
-    throw e;
-  }
-}
-
-async function parallelGet(url, attempt = 0) {
-  try {
-    return await axios.get(url, { headers: { 'x-apikey': FA_KEY }, timeout: 20000 });
-  } catch (e) {
-    if (e.response?.status === 429 && attempt < MAX_RETRIES) {
-      cache.rateLimitHits++;
-      await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
-      return parallelGet(url, attempt + 1);
-    }
-    throw e;
-  }
-}
 
 function fmtTime(isoStr, timezone) {
   if (!isoStr) return '-';
@@ -141,35 +92,14 @@ function mapFlight(f, extra = {}) {
   };
 }
 
-async function attachInbound(flight) {
-  if (!flight._inboundId) return flight;
-  let inb = null;
-  try {
-    const r = await parallelGet(`${FA_URL}/flights/${flight._inboundId}`);
-    inb = r.data?.flights?.[0] || null;
-  } catch(e) { return flight; }
-  if (!inb) return flight;
-
-  const tz = flight._tz;
-  const inbEstArrIso = inb.estimated_in || inb.estimated_on || inb.scheduled_in;
-  flight.inboundFlightNum = inb.ident_iata || inb.ident || '-';
-  flight.inboundOrigin = inb.origin?.code_iata || '-';
-  flight.inboundSchedArr = fmtTime(inb.scheduled_in, tz);
-  flight.inboundEstArr = fmtTime(inbEstArrIso, tz);
-  flight.inboundActualArr = fmtTime(inb.actual_in || inb.actual_on, tz);
-  flight.inboundLanded = !!(inb.actual_in || inb.actual_on);
-  if (inbEstArrIso && flight.estDepIso && !flight.inboundLanded) {
-    const readyTime = new Date(inbEstArrIso).getTime() + TURNAROUND_MIN * 60000;
-    const estDepTime = new Date(flight.estDepIso).getTime();
-    const slipMins = Math.round((readyTime - estDepTime) / 60000);
-    if (slipMins > 0) { flight.willSlip = true; flight.slipMins = slipMins; }
-    else { flight.willSlip = false; }
-  }
-  return flight;
-}
-
+// During an AUTO search the previous search's rows stay on screen until the new search finishes;
+// rows the new search has already found replace them as it goes.
+let carryRows = null;
+const rowKey = f => `${f.flightNum}|${f.schedDepIso}`;
 function commit() {
-  cache.data = [...acc.confirmed, ...acc.predicted].sort((a, b) => {
+  let rows = [...acc.confirmed, ...acc.predicted];
+  if (carryRows) { const have = new Set(rows.map(rowKey)); rows = rows.concat(carryRows.filter(f => !have.has(rowKey(f)))); }
+  cache.data = rows.sort((a, b) => {
     const r = { high: 0, med: 1, low: 2 };
     return (r[a.risk] - r[b.risk]) || (b.depDelay - a.depDelay);
   });
@@ -180,126 +110,8 @@ function commit() {
   cache.operatorStats = acc.stats;
 }
 
-function ingest(flights, now) {
-  for (const f of flights) {
-    const uaIdent = getUAIdent(f);
-    if (!uaIdent) continue;
-    f._uaIdent = uaIdent;
-    const key = `${uaIdent}-${f.scheduled_out}`;
-    if (acc.seen.has(key)) continue;
-    acc.seen.add(key);
-    acc.totalScanned++;
-    if (!baseEligible(f, now)) continue;
-    if ((f.departure_delay || 0) >= 1800) {
-      acc.confirmed.push(mapFlight(f, { predicted: false }));
-    } else if (f.inbound_fa_flight_id) {
-      acc.candidates.push(mapFlight(f, { predicted: true }));
-    }
-  }
-  commit();
-}
-
-async function fetchOperatorProgressive(operator) {
-  let fetched = 0;
-  let error = null;
-  const horizonMs = Date.now() + HORIZON_HOURS * 3600 * 1000;
-  try {
-    const r = await throttledGet(`${FA_URL}/operators/${operator}/flights/scheduled`, { max_pages: 20 });
-    let batch = r.data?.scheduled || [];
-    fetched += batch.length;
-    ingest(batch, new Date());
-    cache.scanProgress = `${operator}: ${fetched} fetched, ${acc.confirmed.length} confirmed`;
-
-    let nextLink = r.data?.links?.next;
-    let loops = 1;
-    while (nextLink && loops < MAX_PAGE_LOOPS) {
-      const cursorMatch = nextLink.match(/cursor=([^&]+)/);
-      if (!cursorMatch) break;
-      try {
-        const r2 = await throttledGet(`${FA_URL}/operators/${operator}/flights/scheduled`, { max_pages: 20, cursor: cursorMatch[1] });
-        batch = r2.data?.scheduled || [];
-        if (batch.length === 0) break;
-        fetched += batch.length;
-        ingest(batch, new Date());
-        cache.scanProgress = `${operator}: ${fetched} fetched, ${acc.confirmed.length} confirmed`;
-        const lastSched = batch[batch.length - 1]?.scheduled_out;
-        if (lastSched && new Date(lastSched).getTime() > horizonMs) break;
-        nextLink = r2.data?.links?.next;
-      } catch (pageErr) {
-        error = pageErr.response?.status ? `HTTP ${pageErr.response.status} (partial)` : pageErr.message;
-        break;
-      }
-      loops++;
-    }
-  } catch(e) {
-    error = e.response?.status ? `HTTP ${e.response.status}` : e.message;
-  }
-  acc.stats[operator] = { fetched, error: error || null };
-  commit();
-}
-
-async function processInboundBatched(list, label) {
-  for (let i = 0; i < list.length; i += INBOUND_BATCH) {
-    const slice = list.slice(i, i + INBOUND_BATCH);
-    await Promise.all(slice.map(f => attachInbound(f)));
-    commit();
-    cache.scanProgress = `${label} ${Math.min(i + INBOUND_BATCH, list.length)}/${list.length}`;
-  }
-}
-
-async function runScan() {
-  if (cache.refreshing && cache.source === 'flightview') return;   // never interrupt a FlightView search
-  if (cache.refreshing) {
-    const running = cache.refreshStartedAt ? (Date.now() - cache.refreshStartedAt) : 0;
-    if (running < SCAN_TIMEOUT_MS) return;
-    console.warn('Abandoning stuck scan');
-  }
-  cache.refreshing = true;
-  cache.refreshStartedAt = Date.now();
-  cache.rateLimitHits = 0;
-  cache.scanProgress = 'starting';
-  cache.source = 'flightaware';
-  acc = { confirmed: [], predicted: [], candidates: [], seen: new Set(), totalScanned: 0, stats: {} };
-  const t0 = Date.now();
-  console.log('Scan started', new Date().toISOString());
-
-  try {
-    cache.scanProgress = 'fetching all operators';
-    await Promise.all(OPERATORS.map(op => fetchOperatorProgressive(op)));
-
-    cache.scanProgress = `inbound for ${acc.confirmed.length} confirmed`;
-    await processInboundBatched(acc.confirmed, 'confirmed inbound');
-    commit();
-
-    acc.candidates.sort((a, b) => new Date(a.schedDepIso) - new Date(b.schedDepIso));
-    cache.scanProgress = `checking ${acc.candidates.length} candidates`;
-    await processInboundBatched(acc.candidates, 'candidate inbound');
-
-    acc.predicted = acc.candidates.filter(f => {
-      if (!f.inboundEstArr || f.inboundLanded || !f.willSlip) return false;
-      const schedDep = new Date(f.schedDepIso).getTime();
-      const estDep = new Date(f.estDepIso).getTime();
-      const readyTime = estDep + f.slipMins * 60000;
-      return (readyTime - schedDep) / 60000 >= 30;
-    });
-
-    commit();
-    cache.lastError = null;
-    const secs = Math.round((Date.now() - t0) / 1000);
-    cache.scanProgress = `complete in ${secs}s`;
-    console.log(`Scan complete in ${secs}s: ${acc.confirmed.length} confirmed, ${acc.predicted.length} predicted, ${acc.totalScanned} scanned`);
-  } catch(e) {
-    cache.lastError = e.message + (e.response?.status ? ` (HTTP ${e.response.status})` : '');
-    console.error('Scan failed:', e.message);
-  } finally {
-    cache.refreshing = false;
-    cache.refreshStartedAt = null;
-  }
-}
-
 // ===================== FlightView on-demand search =====================
-// Runs ONLY when the Search Flights button is pressed. No schedule, no auto-refresh.
-// Shares the same lock (cache.refreshing) as SCAN NOW, so the two can never overlap.
+// Runs when SEARCH FLIGHTS is pressed, or again and again while AUTO is on. One search at a time (cache.refreshing).
 
 function localDateIn(iso, tz) {
   try {
@@ -322,7 +134,7 @@ function fvTargetsFromDashboard() {
     .filter(Boolean);
 }
 
-// Same inbound math as attachInbound(), but fed from FlightView's previous-flight data.
+// Inbound math, fed from FlightView's previous-flight data.
 function fillInbound(flight, inb, inbEstArrIso) {
   const tz = flight._tz;
   flight.inboundFlightNum = inb.ident_iata || inb.ident || '-';
@@ -341,7 +153,7 @@ function fillInbound(flight, inb, inbEstArrIso) {
   return flight;
 }
 
-// Same PREDICTED rule as runScan(): inbound-driven ready time 30+ min past scheduled departure.
+// PREDICTED rule: inbound-driven ready time 30+ min past scheduled departure.
 function isPredicted(f) {
   if (!f.inboundEstArr || f.inboundLanded || !f.willSlip) return false;
   const schedDep = new Date(f.schedDepIso).getTime();
@@ -350,7 +162,7 @@ function isPredicted(f) {
   return (readyTime - schedDep) / 60000 >= 30;
 }
 
-// Search Flights keeps flights up to 135 min long (SCAN NOW keeps its original 130).
+// Search Flights keeps flights up to 135 min long.
 const FV_MAX_DURATION_MIN = parseInt(process.env.FV_MAX_DURATION_MIN, 10) || 135;
 
 // ---------- JetBlue award availability (one check per route + date shown on the dashboard) ----------
@@ -415,6 +227,13 @@ function assembleFlightView(records, chains) {
     const flight = mapFlight(f, { predicted: !isConfirmed });
     if (f._fv.tail) flight.tail = f._fv.tail;
     if (f._fv.fleet) flight.fleet = f._fv.fleet;
+    // Plane's tail number for the dashboard links. A flight linked to its inbound by FlightView's
+    // "Aircraft's Previous Flight" is the same plane, so it takes the inbound's tail if it has none.
+    {
+      const prevRec = f._fv.prevKey ? records.get(f._fv.prevKey) : null;
+      const t = f._fv.tail || f._fv.tailSeen || (prevRec && (prevRec._fv.tail || prevRec._fv.tailSeen)) || null;
+      if (t) { flight.tailNum = t; flight.tailConfirmed = !!(f._fv.tail || (prevRec && prevRec._fv.tail)); }
+    }
     const jb = cache.jetblue && cache.jetblue[jbKey(flight)];
     if (jb) flight.jetblue = jbSummary(jb, flight.flightNum);
     const prev = f._fv.prevKey ? records.get(f._fv.prevKey) : null;
@@ -434,7 +253,9 @@ function assembleFlightView(records, chains) {
 const fmtSecs = s => `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
 
 // job: { targets } = check the listed flights; { discover: true } = find delays automatically
+let fvRunId = 0;
 async function runFlightViewSearch(job) {
+  const myRun = ++fvRunId;                 // a newer search takes over if this one got stuck
   cache.refreshing = true;                 // set before any await: blocks overlapping runs
   cache.refreshStartedAt = Date.now();
   cache.rateLimitHits = 0;
@@ -442,13 +263,17 @@ async function runFlightViewSearch(job) {
   cache.source = 'flightview';
   cache.lastError = null;
   cache.coverage = null;
-  cache.jetblue = {};
+  if (job.auto) {                          // AUTO: keep JetBlue results under an hour old, keep rows on screen
+    const cutoff = Date.now() - 60 * 60000;
+    for (const [k, r] of Object.entries(cache.jetblue || {})) if (Date.parse(r.checkedAt) < cutoff) delete cache.jetblue[k];
+    carryRows = cache.data.slice();
+  } else { cache.jetblue = {}; carryRows = null; }
   const t0 = Date.now();
   let progress = '';
-  const soFar = () => ` | ${acc.confirmed.length} confirmed, ${acc.predicted.length} predicted so far`;
+  const soFar = () => ` | ${acc.confirmed.length} confirmed, ${acc.predicted.length} predicted so far` + (job.auto ? ' in this search (last search\'s results stay until it finishes)' : '');
   try {
     acc = { confirmed: [], predicted: [], candidates: [], seen: new Set(), totalScanned: 0, stats: {} };
-    if (job.discover) commit();            // clear the previous results when a new search starts
+    if (job.discover && !job.auto) commit();   // pressed SEARCH: clear the previous results
     const onProgress = m => { progress = m; cache.scanProgress = m + (job.discover ? soFar() : ''); };
     const onUpdate = snap => { assembleFlightView(snap.records, snap.chains); cache.scanProgress = progress + soFar(); };
     const result = job.discover
@@ -457,15 +282,12 @@ async function runFlightViewSearch(job) {
     const chains = result.chains || flightview.computeChains(result.records, TURNAROUND_MIN);
     acc.stats = result.counts
       ? { FlightView: { fetched: result.counts.flightview, error: result.stoppedReason || null },
-          United: { fetched: result.counts.united, error: null },
-          FlightAwareWeb: { fetched: result.counts.flightaware, error: null },
-          Flightradar24: { fetched: result.counts.fr24 || 0, error: null },
-          AirNav: { fetched: result.counts.airnav || 0, error: null },
           adsbLol: { fetched: result.counts.adsb || 0, error: null } }
       : { FlightView: { fetched: result.pages, error: result.stoppedReason || null } };
     cache.source = 'flightview';
     cache.discoveryStats = result.stats || null;
     cache.coverage = result.coverage || null;
+    carryRows = null;                      // search finished: show only what it found
     assembleFlightView(result.records, chains);
     cache.lastError = result.stoppedReason || null;
     const secs = Math.round((Date.now() - t0) / 1000);
@@ -488,7 +310,8 @@ async function runFlightViewSearch(job) {
       cache.scanProgress = `FlightView search ${result.stoppedReason ? 'STOPPED' : 'complete'} in ${secs}s - ` +
         `${result.pages} pages, ${result.records.size} flights` + notes;
     }
-    const final = cache.scanProgress;
+    const final = (job.auto ? 'AUTO: ' : '') + cache.scanProgress;
+    cache.scanProgress = final;
     const jbNote = await checkJetBlue();
     cache.scanProgress = final + (jbNote ? ` | ${jbNote}` : '');
     console.log(cache.scanProgress);
@@ -497,8 +320,16 @@ async function runFlightViewSearch(job) {
     cache.scanProgress = 'FlightView search failed';
     console.error('FlightView search failed:', e.message);
   } finally {
-    cache.refreshing = false;
-    cache.refreshStartedAt = null;
+    if (myRun === fvRunId) { cache.refreshing = false; cache.refreshStartedAt = null; carryRows = null; }
+  }
+}
+
+// safety net: a search stuck far past its time limit no longer blocks new searches
+function releaseStuckSearch() {
+  const stuckMs = (discovery.config().maxMinutes + 15) * 60000;
+  if (cache.refreshing && cache.refreshStartedAt && Date.now() - cache.refreshStartedAt > stuckMs) {
+    console.error(`Search stuck for ${Math.round((Date.now() - cache.refreshStartedAt) / 60000)} min - releasing the lock`);
+    cache.refreshing = false; cache.refreshStartedAt = null; carryRows = null;
   }
 }
 
@@ -507,8 +338,10 @@ app.post('/api/flightview/search', (req, res) => {
     return res.json({ success: false, disabled: true,
       message: 'FlightView live retrieval is OFF (Railway variable FLIGHTVIEW_LIVE is not "true") - no pages were requested.' });
   }
+  releaseStuckSearch();
   if (cache.refreshing) {
-    return res.status(409).json({ success: false, busy: true, message: 'A scan or search is already running - wait for it to finish.' });
+    return res.status(409).json({ success: false, busy: true, message: autoMode
+      ? 'AUTO is already searching - results appear as they are found.' : 'A search is already running - wait for it to finish.' });
   }
   const date = /^\d{4}-\d{2}-\d{2}$/.test(req.body?.date || '') ? req.body.date : null;
   const raw = Array.isArray(req.body?.flights) ? req.body.flights : String(req.body?.flights || '').split(/[,\n]+/);
@@ -536,9 +369,9 @@ app.get('/api/flightview/status', (req, res) => {
     const exe = process.env.FV_CHROMIUM_PATH || pw.chromium.executablePath();
     browser.chromium = !!exe && require('fs').existsSync(exe);
   } catch (e) { browser.error = e.message.split('\n')[0]; }
-  const sources = { flightview: fetchers.sourceMode('flightview'), united: fetchers.sourceMode('united'), flightawareWeb: fetchers.sourceMode('flightaware'), fr24: fetchers.sourceMode('fr24'), airnav: fetchers.sourceMode('airnav'), adsb: fetchers.sourceMode('adsb'), jetblue: fetchers.sourceMode('jetblue') };
+  const sources = { flightview: fetchers.sourceMode('flightview'), adsb: fetchers.sourceMode('adsb'), jetblue: fetchers.sourceMode('jetblue') };
   res.json({ mode: flightview.mode(), sources, browser, maxFlights: c.maxFlights, maxPages: c.maxPages, prevDepth: c.prevDepth, pageGapMs: c.pageGapMs,
-    discovery: discovery.config(), speed: fetchers.speedConfig(), maxDurationMin: FV_MAX_DURATION_MIN, lastDiscovery: cache.discoveryStats || null, coverage: cache.coverage || null, busy: cache.refreshing });
+    discovery: discovery.config(), speed: fetchers.speedConfig(), maxDurationMin: FV_MAX_DURATION_MIN, lastDiscovery: cache.discoveryStats || null, coverage: cache.coverage || null, busy: cache.refreshing, auto: { on: autoMode, gapMin: AUTO_GAP_MIN, searchesDone: autoRuns } });
 });
 // =================== end FlightView on-demand search ===================
 
@@ -553,32 +386,38 @@ function liveData() {
   });
 }
 
-function setAuto(on) {
-  autoMode = !!on;
-  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
-  if (autoMode) {
-    runScan();
-    autoTimer = setInterval(runScan, AUTO_INTERVAL_MIN * 60 * 1000);
-    console.log('AUTO mode ON');
-  } else {
-    console.log('AUTO mode OFF');
-  }
+// ---------- AUTO: repeat the delay search until turned off ----------
+// Each search runs to the end (up to its 30-minute limit), then the next starts after AUTO_GAP_MIN.
+// Turning AUTO off lets the search that is running finish, and starts no more.
+// The on/off state is kept in a small file so a crash restart keeps it; a new deploy starts with AUTO off.
+const AUTO_FILE = path.join(require('os').tmpdir(), 'united-tracker-auto.json');
+let autoRuns = 0;
+function saveAuto() { try { require('fs').writeFileSync(AUTO_FILE, JSON.stringify({ on: autoMode })); } catch (e) {} }
+function scheduleAuto(delayMs) {
+  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+  if (autoMode) autoTimer = setTimeout(autoTick, delayMs);
 }
-
-app.get('/api/keytest', async (req, res) => {
-  const out = {};
-  try {
-    const r = await axios.get(`${FA_URL}/operators/UAL/flights/scheduled`, {
-      headers: { 'x-apikey': FA_KEY }, params: { max_pages: 1 }, timeout: 20000
-    });
-    out.operatorTest = { status: r.status, count: (r.data?.scheduled || []).length };
-  } catch(e) {
-    out.operatorTest = { error: e.response?.status || e.message };
+async function autoTick() {
+  autoTimer = null;
+  if (!autoMode) return;
+  if (flightview.mode() === 'disabled') {
+    autoMode = false; saveAuto();
+    cache.lastError = 'AUTO turned off: FlightView live retrieval is OFF (Railway variable FLIGHTVIEW_LIVE)';
+    return;
   }
-  out.keyPreview = FA_KEY ? `${FA_KEY.slice(0,4)}...${FA_KEY.slice(-4)}` : 'MISSING';
-  out.keyFromEnv = !!process.env.FA_KEY;
-  res.json(out);
-});
+  releaseStuckSearch();
+  if (cache.refreshing) return scheduleAuto(30000);     // a search is already running: check again shortly
+  autoRuns++;
+  await runFlightViewSearch({ discover: true, auto: true });
+  scheduleAuto(AUTO_GAP_MIN * 60000);
+}
+function setAuto(on) {
+  const was = autoMode;
+  autoMode = !!on;
+  saveAuto();
+  if (autoMode && !was) { autoRuns = 0; console.log('AUTO mode ON'); scheduleAuto(0); }
+  if (!autoMode) { scheduleAuto(0); if (was) console.log('AUTO mode OFF'); }
+}
 
 app.get('/api/delays', (req, res) => {
   const live = liveData();
@@ -593,6 +432,7 @@ app.get('/api/delays', (req, res) => {
     dataStale: age !== null && age > MAX_DATA_AGE_MS,
     refreshing: cache.refreshing,
     autoMode,
+    autoGapMin: AUTO_GAP_MIN,
     rateLimitHits: cache.rateLimitHits,
     scanProgress: cache.scanProgress,
     lastError: cache.lastError,
@@ -602,15 +442,6 @@ app.get('/api/delays', (req, res) => {
     flightviewMode: flightview.mode(),
     timestamp: new Date().toISOString()
   });
-});
-
-app.get('/api/scan', (req, res) => {
-  runScan();
-  res.json({ success: true, message: 'Scan started' });
-});
-app.post('/api/scan', (req, res) => {
-  runScan();
-  res.json({ success: true, message: 'Scan started' });
 });
 
 app.get('/api/auto', (req, res) => {
@@ -632,5 +463,8 @@ process.on('unhandledRejection', (err) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT} - PREMIUM mode, AUTO OFF`);
+  let resume = false;
+  try { resume = JSON.parse(require('fs').readFileSync(AUTO_FILE, 'utf8')).on === true; } catch (e) {}
+  console.log(`Server running on port ${PORT} - AUTO ${resume ? 'ON (resumed)' : 'OFF'}`);
+  if (resume) setAuto(true);
 });
